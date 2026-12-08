@@ -69,6 +69,9 @@ var black_king_switch_used = false
 var fifty_move_rule = 0
 var unique_board_moves : Array = []
 var amount_of_same : Array = []
+var game_over := false
+var ending_popup_scene = preload("res://scenesMenu/EndingPopup.tscn")
+var ending_popup
 
 
 func _ready():
@@ -87,6 +90,9 @@ func _ready():
 	board.append([0, -7,  0, -8,  0, -9,  0, -9,  0, -8,  0, -7,  0]) # row 9
 
 	display_board()
+	ending_popup = ending_popup_scene.instantiate()
+	ending_popup.top_level = true
+	add_child(ending_popup)
 
 	# Connect promotion‐button signals
 	var white_buttons = get_tree().get_nodes_in_group("white_pieces")
@@ -95,9 +101,33 @@ func _ready():
 		button.pressed.connect(self._on_button_pressed.bind(button))
 	for button in black_buttons:
 		button.pressed.connect(self._on_button_pressed.bind(button))
+	_add_ai_button()
+
+
+func _add_ai_button() -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = 20
+	add_child(layer)
+	var button := CheckButton.new()
+	button.text = "AI"
+	button.position = Vector2(16, 56)
+	button.add_theme_font_size_override("font_size", 32)
+	button.add_theme_color_override("font_color", Color.WHITE)
+	button.add_theme_color_override("font_pressed_color", Color(0.8, 0.8, 1))
+	button.set_pressed_no_signal(GameSettings.is_single_player)
+	button.toggled.connect(_on_ai_toggled)
+	layer.add_child(button)
+
+
+func _on_ai_toggled(on: bool) -> void:
+	GameSettings.is_single_player = on
+	if on and not white and not game_over:
+		make_ai_move()
 
 
 func _input(event):
+	if game_over:
+		return
 	if event is InputEventMouseButton and event.pressed and promotion_square == null:
 		if event.button_index == MOUSE_BUTTON_LEFT:
 			if is_mouse_out():
@@ -121,6 +151,8 @@ func is_mouse_out():
 
 
 func display_board():
+	if pieces == null or turn == null:
+		return
 	# Clear existing child sprites
 	for child in pieces.get_children():
 		child.queue_free() 
@@ -196,6 +228,8 @@ func show_dots():
 
 
 func delete_dots():
+	if dots == null:
+		return
 	for child in dots.get_children():
 		child.queue_free()
 
@@ -209,26 +243,35 @@ func set_move(var2, var1):
 				fifty_move_rule = 0
 
 			var moving_piece = board[selected_piece.x][selected_piece.y]
-			# Place piece
+			var target_piece = board[var2][var1]
+			var is_king_swap = (
+				abs(moving_piece) == 6
+				and target_piece != 0
+				and sign(target_piece) == sign(moving_piece)
+			)
+			# Place piece (or swap king with a friendly piece once per side)
 			board[var2][var1] = moving_piece
-			board[selected_piece.x][selected_piece.y] = 0
+			board[selected_piece.x][selected_piece.y] = target_piece if is_king_swap else 0
 
 			# If it's the king, update king pos
 			if abs(moving_piece) == 6:
 				if moving_piece > 0:
 					white_king_pos = Vector2(var2, var1)
+					if is_king_swap:
+						white_king_switch_used = true
 				else:
 					black_king_pos = Vector2(var2, var1)
-
-				# If occupying opponent's citadel => "win"
-				if moving_piece > 0 and white_king_pos == Vector2(8, 12):
-					print("Win: White King occupies Black's citadel!")
-				elif moving_piece < 0 and black_king_pos == Vector2(1, 0):
-					print("Win: Black King occupies White's citadel!")
+					if is_king_swap:
+						black_king_switch_used = true
 
 			white = not white
 			threefold_position(board)
 			display_board()
+			var citadel = citadel_winner()
+			if citadel == 1:
+				finish_game("white")
+			elif citadel == -1:
+				finish_game("black")
 			break
 
 	delete_dots()
@@ -241,16 +284,133 @@ func set_move(var2, var1):
 		show_options()
 		state = true
 	else:
-		if is_stalemate():
+		if not game_over and is_stalemate():
 			if (white and is_in_check(white_king_pos)) or (not white and is_in_check(black_king_pos)):
-				print("CHECKMATE")
+				finish_game("black" if white else "white")
 			else:
-				print("Win")
+				finish_game("draw")
 
-		if fifty_move_rule == 50:
-			print("DRAW")
-		elif insuficient_material():
-			print("DRAW")
+		if not game_over and fifty_move_rule == 50:
+			finish_game("draw")
+		elif not game_over and insuficient_material():
+			finish_game("draw")
+
+		if not game_over and GameSettings.is_single_player and not white:
+			make_ai_move()
+
+
+func citadel_winner() -> int:
+	if white_king_pos == Vector2(8, 12):
+		return 1
+	if black_king_pos == Vector2(1, 0):
+		return -1
+	return 0
+
+
+func finish_game(result: String) -> void:
+	game_over = true
+	if ending_popup == null:
+		print(result)
+		return
+	if result == "draw":
+		ending_popup.show_popup(Global.Player.WHITE, true)
+	elif result == "white":
+		ending_popup.show_popup(Global.Player.BLACK, false)
+	else:
+		ending_popup.show_popup(Global.Player.WHITE, false)
+
+
+func make_ai_move() -> void:
+	if game_over or white:
+		return
+	var choice = choose_ai_move()
+	if choice == null:
+		return
+	selected_piece = choice["origin"]
+	moves = get_moves(selected_piece)
+	set_move(int(choice["dest"].x), int(choice["dest"].y))
+
+
+func choose_ai_move() -> Variant:
+	var best: Variant = null
+	var best_score := 999999
+	for row in BOARD_LENGTH:
+		for col in BOARD_WIDTH:
+			if board[row][col] >= 0:
+				continue
+			var origin := Vector2(row, col)
+			for dest in get_moves(origin):
+				if board[dest.x][dest.y] < 0 and board[row][col] != -6:
+					continue
+				var score := _score_after_black_move(origin, dest)
+				if score < best_score:
+					best_score = score
+					best = {"origin": origin, "dest": dest}
+	return best
+
+
+func _score_after_black_move(origin: Vector2, dest: Vector2) -> int:
+	var moving: int = board[origin.x][origin.y]
+	var captured: int = board[dest.x][dest.y]
+	var saved_black_king: Vector2 = black_king_pos
+	var is_king_swap := moving == -6 and captured < 0
+	board[dest.x][dest.y] = moving
+	board[origin.x][origin.y] = captured if is_king_swap else 0
+	if moving == -6:
+		black_king_pos = dest
+	var score := _material_for_white()
+	if is_king_swap:
+		score += 10
+	board[origin.x][origin.y] = moving
+	board[dest.x][dest.y] = captured
+	black_king_pos = saved_black_king
+	return score
+
+
+func _material_for_white() -> int:
+	var score := 0
+	for row in BOARD_LENGTH:
+		for col in BOARD_WIDTH:
+			var piece: int = board[row][col]
+			var value := _tamerlane_value(piece)
+			score += value if piece > 0 else -value
+	if citadel_winner() == 1:
+		score += 50000
+	elif citadel_winner() == -1:
+		score -= 50000
+	return score
+
+
+func _tamerlane_value(piece: int) -> int:
+	match abs(piece):
+		1:
+			return 100
+		2:
+			return 300
+		3:
+			return 320
+		4:
+			return 500
+		5:
+			return 900
+		6:
+			return 20000
+		7:
+			return 150
+		8:
+			return 250
+		9:
+			return 200
+		10:
+			return 350
+		11:
+			return 600
+		12:
+			return 180
+		13:
+			return 180
+		_:
+			return 0
 
 
 func get_moves(selected: Vector2):
@@ -453,17 +613,17 @@ func get_king_moves(piece_position: Vector2):
 				board[piece_position.x][piece_position.y] = old_val
 				board[pos.x][pos.y] = temp
 
+	# Restore the king before evaluating swap destinations
+	if white:
+		board[white_king_pos.x][white_king_pos.y] = old_val
+	else:
+		board[black_king_pos.x][black_king_pos.y] = old_val
+
 	# "King switch places once" rule:
 	if white and not white_king_switch_used:
 		_moves += get_king_swap_moves(piece_position, true)
 	elif not white and not black_king_switch_used:
 		_moves += get_king_swap_moves(piece_position, false)
-
-	# Restore the king
-	if white:
-		board[white_king_pos.x][white_king_pos.y] = old_val
-	else:
-		board[black_king_pos.x][black_king_pos.y] = old_val
 
 	return _moves
 
@@ -508,7 +668,7 @@ func get_king_swap_moves(king_pos: Vector2, is_white: bool) -> Array:
 
 
 # ------------------------------- ELEPHANT (7) -------------------------
-# Moves two squares diagonally, leaps over the intermediate square (Alfil move).
+# Two squares diagonally. The midpoint must be empty; a piece there blocks the move.
 func get_elephant_moves(piece_position: Vector2) -> Array:
 	var _moves = []
 	var offsets = [
